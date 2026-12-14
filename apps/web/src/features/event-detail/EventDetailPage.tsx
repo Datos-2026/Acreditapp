@@ -743,11 +743,43 @@ export function EventDetailPage() {
     return data && data.inEvent ? (data.eventPerson as EventPerson) : null;
   }, [exactCuilQuery.data]);
 
+  /** Búsqueda por nombre/apellido en el directorio (personas fuera de la base del evento). */
+  const directoryNameQuery = useQuery({
+    queryKey: ["directory", id, "byName", debouncedSearch],
+    queryFn: async () =>
+      (
+        await api.get<
+          | { directoryKind: "gcba"; rows: DirectoryPersonDto[] }
+          | { directoryKind: "vecinos"; rows: VecinoDirectoryPersonDto[] }
+        >(`/events/${id}/directory/search?q=${encodeURIComponent(debouncedSearch)}`)
+      ).data,
+    enabled: tab === "Acreditar" && !isExactDocumentSearch && /[a-zA-ZÀ-ÿ]{2,}/.test(debouncedSearch) && debouncedSearch.length >= 3
+  });
+
+  const directoryNameMatches = useMemo((): Extract<DirectorySearchResult, { fromDirectory: true }>[] => {
+    const data = directoryNameQuery.data;
+    if (!data || isExactDocumentSearch) return [];
+    return data.directoryKind === "vecinos"
+      ? data.rows.map((p) => ({ inEvent: false as const, fromDirectory: true as const, directoryKind: "vecinos" as const, directoryPerson: p }))
+      : data.rows.map((p) => ({ inEvent: false as const, fromDirectory: true as const, directoryKind: "gcba" as const, directoryPerson: p }));
+  }, [directoryNameQuery.data, isExactDocumentSearch]);
+
+  const [selectedDirectoryKey, setSelectedDirectoryKey] = useState<string | null>(null);
+  const directoryMatchKey = (m: Extract<DirectorySearchResult, { fromDirectory: true }>) =>
+    m.directoryKind === "vecinos" ? `v:${m.directoryPerson.dni}` : `g:${m.directoryPerson.cuilNormalized}`;
+
+  useEffect(() => {
+    setSelectedDirectoryKey(null);
+  }, [debouncedSearch]);
+
   const directoryMatch = useMemo((): Extract<DirectorySearchResult, { fromDirectory: true }> | null => {
     const data = exactCuilQuery.data;
     if (data && !data.inEvent && data.fromDirectory) return data;
+    if (selectedDirectoryKey) {
+      return directoryNameMatches.find((m) => directoryMatchKey(m) === selectedDirectoryKey) ?? null;
+    }
     return null;
-  }, [exactCuilQuery.data]);
+  }, [exactCuilQuery.data, selectedDirectoryKey, directoryNameMatches]);
 
   const directoryManualPayload = useMemo((): { cuilNormalized?: string; dni?: string } | null => {
     if (!directoryMatch) return null;
@@ -895,6 +927,8 @@ export function EventDetailPage() {
         });
       }
       setSelected(null);
+      setSelectedDirectoryKey(null);
+      void queryClient.invalidateQueries({ queryKey: ["directory", id] });
       setShowDirectoryFueraConfirm(false);
       setAccreditMesa("");
       setLastSearchedCuil("");
@@ -1326,6 +1360,19 @@ export function EventDetailPage() {
                     return;
                   }
 
+                  if (
+                    !directoryMatch &&
+                    displayRows.length === 0 &&
+                    referenteRows.length === 0 &&
+                    directoryNameMatches.length === 1
+                  ) {
+                    e.preventDefault();
+                    setSelected(null);
+                    setSelectedReferenteId(null);
+                    setSelectedDirectoryKey(directoryMatchKey(directoryNameMatches[0]));
+                    return;
+                  }
+
                   if (enableReferentes && referenteRows.length === 1 && displayRows.length === 0) {
                     e.preventDefault();
                     setSelected(null);
@@ -1348,6 +1395,7 @@ export function EventDetailPage() {
                   if (displayRows.length === 1) {
                     e.preventDefault();
                     const only = displayRows[0] as EventPerson;
+                    setSelectedDirectoryKey(null);
                     setSelected(only);
                     setSelectedReferenteId(null);
                     setSearchedOnce(true);
@@ -1412,7 +1460,7 @@ export function EventDetailPage() {
               </p>
             ) : livePeopleQuery.isError || exactCuilQuery.isError ? (
               <p className="message-error">No se pudo consultar la base en este momento. Reintentá.</p>
-            ) : directoryMatch && displayRows.length === 0 && referenteRows.length === 0 ? (
+            ) : directoryMatch && isExactDocumentSearch && displayRows.length === 0 && referenteRows.length === 0 ? (
               <div>
                 <p className="label-md field-label">
                   Resultados (directorio {isVecinosEvent ? "vecinos" : "GCBA"})
@@ -1461,6 +1509,7 @@ export function EventDetailPage() {
                       onClick={() => {
                         setSearchedOnce(true);
                         setSelectedReferenteId(null);
+                        setSelectedDirectoryKey(null);
                         setSelected(row as EventPerson);
                         setLastSearchedCuil(row.person.cuilNormalized);
                       }}
@@ -1499,7 +1548,7 @@ export function EventDetailPage() {
             debouncedSearch.length >= 2 &&
             displayRows.length === 0 &&
             referenteRows.length === 0 &&
-            !directoryMatch ? (
+            !(directoryMatch && isExactDocumentSearch) ? (
               <div style={{ marginTop: "1rem" }}>
                 <p className="message-warning">No hay coincidencias en la base para esta búsqueda.</p>
                 {isAccreditationClosed ? (
@@ -1524,6 +1573,48 @@ export function EventDetailPage() {
                     </button>
                   </RoleGuard>
                 )}
+              </div>
+            ) : null}
+            {debouncedSearch.length >= 2 && !isExactDocumentSearch && directoryNameMatches.length > 0 ? (
+              <div style={{ marginTop: "1.25rem" }}>
+                <p className="label-md field-label">
+                  Fuera de base · directorio {isVecinosEvent ? "vecinos" : "GCBA"} ({directoryNameMatches.length})
+                </p>
+                <div className="live-results-grid live-results-grid--dark">
+                  {directoryNameMatches.map((m) => {
+                    const key = directoryMatchKey(m);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`live-result-card${selectedDirectoryKey === key ? " live-result-card--active" : ""}`}
+                        onClick={() => {
+                          setSearchedOnce(true);
+                          setSelected(null);
+                          setSelectedReferenteId(null);
+                          setSelectedDirectoryKey(key);
+                        }}
+                      >
+                        <p className="live-result-card__name">{`${m.directoryPerson.lastName}, ${m.directoryPerson.firstName}`}</p>
+                        {m.directoryKind === "vecinos" ? (
+                          <>
+                            <p className="live-result-card__meta">DNI {m.directoryPerson.dni}</p>
+                            {m.directoryPerson.comuna ? (
+                              <p className="live-result-card__meta">{m.directoryPerson.comuna}</p>
+                            ) : null}
+                          </>
+                        ) : (
+                          <>
+                            <p className="live-result-card__meta">{m.directoryPerson.cuilNormalized}</p>
+                            <p className="live-result-card__meta">{m.directoryPerson.ministerio ?? "Sin ministerio"}</p>
+                            <p className="live-result-card__meta">{m.directoryPerson.litPuesto ?? "Sin rol"}</p>
+                          </>
+                        )}
+                        <span className="status-pill status-pill--draft">Fuera de base</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             ) : null}
           </div>

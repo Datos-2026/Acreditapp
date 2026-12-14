@@ -1777,6 +1777,92 @@ router.get("/:id/people/search", async (req, res, next) => {
   }
 });
 
+/**
+ * Búsqueda por nombre/apellido en el directorio (GCBA o vecinos), excluyendo a quienes
+ * ya están cargados en la base del evento. Sirve para acreditar fuera de base sin DNI.
+ */
+router.get("/:id/directory/search", async (req, res, next) => {
+  try {
+    await ensureAccess(req.params.id, req.auth!.id, req.auth!.role);
+    const event = await prisma.event.findUniqueOrThrow({
+      where: { id: req.params.id },
+      select: { kind: true }
+    });
+    const q = String(req.query.q ?? "").trim();
+    const tokens = q
+      .split(/[\s,]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2 && !/^\d+$/.test(t))
+      .slice(0, 4);
+    if (tokens.length === 0 || q.length < 3) {
+      res.json({ directoryKind: event.kind === "vecinos" ? "vecinos" : "gcba", rows: [] });
+      return;
+    }
+    const nameFilters = tokens.map((t) => ({
+      OR: [
+        { lastName: { contains: t, mode: Prisma.QueryMode.insensitive } },
+        { firstName: { contains: t, mode: Prisma.QueryMode.insensitive } }
+      ]
+    }));
+    const LIMIT = 20;
+
+    if (event.kind === "vecinos") {
+      const candidates = await prisma.vecinoDirectoryPerson.findMany({
+        where: { AND: nameFilters },
+        orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
+        take: LIMIT * 2
+      });
+      const dnis = candidates.map((c) => c.dni);
+      const inEvent = dnis.length
+        ? await prisma.eventPerson.findMany({
+            where: {
+              eventId: req.params.id,
+              person: { OR: [{ dni: { in: dnis } }, { cuilNormalized: { in: dnis.map(syntheticCuilFromDni) } }] }
+            },
+            select: { person: { select: { dni: true } } }
+          })
+        : [];
+      const taken = new Set(inEvent.map((e) => e.person.dni).filter(Boolean) as string[]);
+      res.json({
+        directoryKind: "vecinos",
+        rows: candidates
+          .filter((c) => !taken.has(c.dni))
+          .slice(0, LIMIT)
+          .map(toVecinoDirectoryPersonDto)
+      });
+      return;
+    }
+
+    const candidates = await prisma.directoryPerson.findMany({
+      where: { AND: nameFilters },
+      orderBy: [{ lastName: "asc" }, { firstName: "asc" }],
+      take: LIMIT * 2
+    });
+    const cuils = candidates.map((c) => c.cuilNormalized);
+    const dnis = candidates.map((c) => c.dni).filter((d): d is string => Boolean(d));
+    const inEvent = cuils.length
+      ? await prisma.eventPerson.findMany({
+          where: {
+            eventId: req.params.id,
+            person: { OR: [{ cuilNormalized: { in: cuils } }, ...(dnis.length ? [{ dni: { in: dnis } }] : [])] }
+          },
+          select: { person: { select: { cuilNormalized: true, dni: true } } }
+        })
+      : [];
+    const takenCuils = new Set(inEvent.map((e) => e.person.cuilNormalized));
+    const takenDnis = new Set(inEvent.map((e) => e.person.dni).filter(Boolean) as string[]);
+    res.json({
+      directoryKind: "gcba",
+      rows: candidates
+        .filter((c) => !takenCuils.has(c.cuilNormalized) && !(c.dni && takenDnis.has(c.dni)))
+        .slice(0, LIMIT)
+        .map(toDirectoryPersonDto)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.post(
   "/:id/people/manual-from-directory",
   requireRoles(...ACCREDIT_ROLES),
